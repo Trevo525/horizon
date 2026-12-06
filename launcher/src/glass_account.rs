@@ -17,7 +17,7 @@ impl Launcher {
         }
         let left = self.glass_who_plays();
         let right = self.glass_microsoft_card(cx);
-        if wide {
+        let cards = if wide {
             div()
                 .flex()
                 .flex_row()
@@ -31,7 +31,49 @@ impl Launcher {
                 .gap(px(16.))
                 .child(left.w_full().min_w_0().p(px(20.)))
                 .child(right.w_full())
-        }
+        };
+        // Only Linux and FreeBSD keep a file of the launcher's own to copy a sign-in into.
+        cards.when(cfg!(any(target_os = "linux", target_os = "freebsd")), |d| {
+            d.child(self.keep_signin_row(cx))
+        })
+    }
+
+    /// The row that keeps a copy of each sign-in outside the system keyring, for Game Mode
+    /// (Steam Deck), where the keyring's unlock prompt can't appear.
+    fn keep_signin_row(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let on = self.settings.keep_signin_without_keyring;
+        ui::setting_row(
+            tr("Keep my sign-in available without the system keyring"),
+            Some(
+                div()
+                    .text_color(crate::glass_ui::danger())
+                    .child(tr(account::KEEP_SIGNIN_WARNING))
+                    .into_any_element(),
+            ),
+            Some(
+                crate::switch("keep-signin-copy", on, &t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        let keep = !this.settings.keep_signin_without_keyring;
+                        let keys: Vec<String> = this
+                            .accounts
+                            .accounts
+                            .iter()
+                            .map(|a| a.uuid.clone())
+                            .collect();
+                        if let Err(e) = account::keep_signin_copy(keep, &keys) {
+                            // The setting promises a copy the keychain couldn't give.
+                            crate::glass_toast::say(e);
+                            cx.notify();
+                            return;
+                        }
+                        this.settings.keep_signin_without_keyring = keep;
+                        this.save_settings();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ),
+        )
     }
 
     /// The player now.

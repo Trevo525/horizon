@@ -181,6 +181,11 @@ pub struct Settings {
     /// move even when the system asks for less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduce_motion: Option<bool>,
+    /// Linux: keep a copy of each sign-in in the launcher's own encrypted secrets file, so Play
+    /// works where the system keyring can't show its unlock prompt (Steam's Game Mode). Off by
+    /// default: with it off, the file holds only what the keyring refused (`account::Layered`).
+    #[serde(default)]
+    pub keep_signin_without_keyring: bool,
 }
 
 impl Settings {

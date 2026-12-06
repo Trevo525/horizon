@@ -286,6 +286,7 @@ impl Launcher {
             return;
         };
         self.client_error = None;
+        self.client_error_keyring = false;
         if self.prepare_version(tag.clone(), backend::MinecraftFrom::Install) {
             self.play_when_prepared = Some((tag, instance));
         } else if !self.preparing && self.prepare_error.is_none() {
@@ -413,6 +414,7 @@ impl Launcher {
     /// the command arrives.
     pub(crate) fn start_java(&mut self, instance: instances::Instance, server: Option<String>) {
         self.client_error = None;
+        self.client_error_keyring = false;
         self.crash = None;
         self.prepare_log.clear();
         self.client_started =
@@ -578,6 +580,7 @@ impl Launcher {
         }
         self.starting_work = work;
         self.client_error = None;
+        self.client_error_keyring = false;
         self.crash = None;
         self.prepare_log.clear();
         // A little earlier than the spawn: file times can be coarse.

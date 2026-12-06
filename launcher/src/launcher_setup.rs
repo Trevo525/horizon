@@ -207,6 +207,7 @@ impl Launcher {
             prepare_fix: None,
             client: None,
             client_error: None,
+            client_error_keyring: false,
             client_started: None,
             client_home: None,
             client_build: None,

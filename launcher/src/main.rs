@@ -18,6 +18,7 @@ mod agents_page;
 mod blocks;
 mod build_mode;
 mod cli;
+mod cli_error;
 mod cli_tools;
 mod collection;
 mod console;
@@ -470,6 +471,9 @@ struct Launcher {
     prepare_fix: Option<PrepareFix>,
     client: Option<Running>,
     client_error: Option<String>,
+    /// Whether `client_error` is the keyring's (`account::game_mode_keyring`): Play then offers
+    /// the setting that keeps a copy outside it, or, in Game Mode, signing in again.
+    client_error_keyring: bool,
     /// When the running client started, to tell its crash report from older ones.
     client_started: Option<std::time::SystemTime>,
     /// The folder the running game keeps its settings in: the game home, or a modpack's.

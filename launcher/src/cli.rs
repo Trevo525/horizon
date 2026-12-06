@@ -889,7 +889,10 @@ enum Cmd {
     /// violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any
     /// hue), background PATH (a picture behind Home; "default"
     /// shows Horizon's landscape), cache-limit-gib N (managed cache limit
-    /// in GiB: 10, 25 (default), 50, 100; 0 disables automatic cleanup)
+    /// in GiB: 10, 25 (default), 50, 100; 0 disables automatic cleanup), keep-signin-without-keyring
+    /// on|off (Linux, less secure: keep a copy of each sign-in in a file the launcher opens without
+    /// a password, so Play works where the system keyring can't be unlocked, such as Steam's Game
+    /// Mode)
     Settings {
         #[arg(value_parser = SETTING_KEYS)]
         key: Option<String>,
@@ -1045,7 +1048,7 @@ pub fn command() -> clap::Command {
 pub const AI_COMMANDS: [&str; 2] = ["mcp", "agent-config"];
 
 /// The keys `settings` sets.
-const SETTING_KEYS: [&str; 14] = [
+const SETTING_KEYS: [&str; 15] = [
     "selected-version",
     "minecraft-dir",
     "server-dir",
@@ -1060,6 +1063,7 @@ const SETTING_KEYS: [&str; 14] = [
     "accent",
     "background",
     "cache-limit-gib",
+    "keep-signin-without-keyring",
 ];
 
 fn on_off(value: &str) -> Result<bool, String> {
@@ -1156,13 +1160,42 @@ fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), 
                 s.proxy = Some(value.trim().to_string());
             }
         }
+        "keep-signin-without-keyring" => {
+            if !cfg!(any(target_os = "linux", target_os = "freebsd")) {
+                return Err(tr("Only Linux keeps sign-ins outside the system keyring.").into());
+            }
+            let keep = on_off(value)?;
+            // As the Accounts switch does: on copies each sign-in out of the keyring now, off
+            // hands the copies back first. The setting changes only when that worked.
+            let keys: Vec<String> = account::Accounts::load()
+                .accounts
+                .into_iter()
+                .map(|a| a.uuid)
+                .collect();
+            account::keep_signin_copy(keep, &keys)?;
+            if keep {
+                eprintln!("{}", tr(account::KEEP_SIGNIN_WARNING));
+            }
+            s.keep_signin_without_keyring = keep;
+        }
         _ => return Err(format!("No setting {key}.")),
     }
     Ok(())
 }
 
+/// What `run` leaves the launcher to do.
+pub enum Outcome {
+    /// The command ran (or failed where its message could be read): exit with this code.
+    Exit(i32),
+    /// No subcommand: open the launcher's window.
+    Window,
+    /// The command failed where no terminal could show it (Steam's shortcuts, Game Mode): a
+    /// window says why.
+    Failed(crate::cli_error::Failure),
+}
+
 /// Runs a subcommand and returns the exit code, or None when the window should open.
-pub fn run() -> Option<i32> {
+pub fn run() -> Outcome {
     use clap::FromArgMatches;
     let no_ai = backend::no_ai();
     let mut definition = command();
@@ -1172,8 +1205,33 @@ pub fn run() -> Option<i32> {
             definition = definition.mut_subcommand(name, |c| c.hide(true));
         }
     }
-    let cli = Cli::from_arg_matches(&definition.get_matches()).unwrap_or_else(|e| e.exit());
-    let command = cli.command?;
+    // Not `get_matches`: that exits on a bad argument, and a Steam shortcut has no terminal to
+    // show why (a doubled `play` from Target and Launch Options both is the usual one).
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let matches = match definition.try_get_matches_from(&args) {
+        Ok(matches) => matches,
+        Err(e) => {
+            // --help and --version too: printed where they always were, with clap's exit code.
+            let _ = e.print();
+            if !e.use_stderr() {
+                return Outcome::Exit(e.exit_code());
+            }
+            let hint = doubled_arguments_hint(&args);
+            if !hint.is_empty() {
+                eprintln!("\n{hint}");
+            }
+            let json = args.iter().any(|a| a == "--json");
+            let message = format!("{}\n\n{hint}", e.render()).trim_end().to_string();
+            return failed(message, !json, e.exit_code());
+        }
+    };
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let Some(command) = cli.command else {
+        return Outcome::Window;
+    };
+    // Only what a shortcut runs gets the window: the launcher's own calls of its CLI (`--json`,
+    // the agent tools) inherit Steam's variables when the launcher was started from Steam.
+    let shortcut = matches!(command, Cmd::Play { .. }) && !cli.json;
     let result = instances::absorb_held_selection().and_then(|()| match command {
         Cmd::Mcp | Cmd::AgentConfig { .. } if no_ai => Err(horizon_platform::no_ai::REFUSAL.into()),
         Cmd::Mcp => crate::mcp::serve().map(|()| 0),
@@ -1185,13 +1243,37 @@ pub fn run() -> Option<i32> {
             result
         }
     });
-    Some(match result {
-        Ok(code) => code,
+    match result {
+        Ok(code) => Outcome::Exit(code),
         Err(e) => {
             eprintln!("error: {e}");
-            1
+            failed(e, shortcut, 1)
         }
-    })
+    }
+}
+
+/// A failing command, said in a window when no terminal can show it: Steam starts a shortcut
+/// with none, and Game Mode hides the one there is, so an error must not be the last thing
+/// anyone sees (#12179's second half). The message is already on stderr; `code` is the exit
+/// code otherwise.
+fn failed(message: String, shortcut: bool, code: i32) -> Outcome {
+    if shortcut && crate::cli_error::steam_launch() {
+        Outcome::Failed(crate::cli_error::failure(&backend::data_dir(), message))
+    } else {
+        Outcome::Exit(code)
+    }
+}
+
+/// The note an argument error gets when `args` look passed twice: Steam copies the `.desktop`
+/// file's `Exec` into a non-Steam shortcut, and typing the same arguments into Launch Options
+/// passes them a second time. Empty otherwise.
+fn doubled_arguments_hint(args: &[std::ffi::OsString]) -> String {
+    let times = |flag: &str| args.iter().filter(|a| *a == flag).count();
+    if times("play") > 1 || times("--instance") > 1 {
+        tr("The arguments look passed twice: Steam copies the shortcut's own arguments into it. Keep them in Target or in Launch Options, not both.").to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn json(value: serde_json::Value) {

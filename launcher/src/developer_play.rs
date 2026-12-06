@@ -18,6 +18,7 @@ impl Launcher {
                         self.owner = Some(false);
                         self.owner_screen_open = true;
                     }
+                    self.client_error_keyring = refused.unreadable;
                     self.client_error = Some(refused.in_window());
                     self.starting_pack = None;
                     self.joining = None;

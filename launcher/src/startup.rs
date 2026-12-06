@@ -105,9 +105,13 @@ fn run_launcher() {
     let setup_window = horizon_launcher::installer::window_mode();
     #[cfg(not(windows))]
     let setup_window: Option<horizon_launcher::setup_args::Mode> = None;
+    // A command that failed where no terminal could show it opens the error window instead.
+    let mut cli_failure = None;
     if setup_window.is_none() {
-        if let Some(code) = cli::run() {
-            std::process::exit(code);
+        match cli::run() {
+            cli::Outcome::Exit(code) => std::process::exit(code),
+            cli::Outcome::Window => {}
+            cli::Outcome::Failed(failure) => cli_failure = Some(failure),
         }
     }
     // The GPU's texture limit, which caps the pictures made from disk (`picture_cache`).
@@ -129,6 +133,10 @@ fn run_launcher() {
                 })
             });
             cx.set_menus(menus());
+            if let Some(failure) = cli_failure {
+                crate::cli_error::open(failure, cx);
+                return;
+            }
             // The setup exe (and `horizon-launcher.exe uninstall`) opens its own window instead.
             #[cfg(windows)]
             if let Some(mode) = setup_window {

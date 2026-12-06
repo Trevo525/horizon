@@ -56,6 +56,7 @@ const INDEX: [&[&str]; 10] = [
         "Sign out",
         "Play as",
         "Skin",
+        "Keep my sign-in available without the system keyring",
     ],
     &[
         "Install new versions automatically",
@@ -496,6 +497,14 @@ impl Launcher {
                     ),
             )
             .child(card)
+    }
+
+    /// Opens Settings at the section named `title` (one of [`SECTIONS`]).
+    pub(crate) fn open_settings_section(&mut self, title: &str) {
+        self.go(Page::Settings);
+        if let Some(at) = SECTIONS.iter().position(|(name, _)| *name == title) {
+            self.settings_pane.scroll_to_top_of_item(at);
+        }
     }
 
     /// The section the list marks, from where the pane's sections are now ([`spy`]). A section's

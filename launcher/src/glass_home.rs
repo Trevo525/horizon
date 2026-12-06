@@ -126,11 +126,50 @@ impl Launcher {
                 actions,
             ))
             .children(self.prepare_notice(cx).map(|notice| notice.mt(px(12.))))
-            .children(
-                self.client_error
-                    .clone()
-                    .map(|error| play_notice(error).mt(px(12.))),
+            .children(self.client_error.clone().map(|error| {
+                let fix = self
+                    .client_error_keyring
+                    .then(|| self.keyring_notice_action(cx));
+                play_notice(error, fix).mt(px(12.))
+            }))
+    }
+
+    /// The way on for the keyring's Play notice: in desktop mode, the setting that keeps a copy
+    /// outside the keyring; in Game Mode, where the keyring can't open, signing in again.
+    fn keyring_notice_action(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        if account::game_mode_here() {
+            // A sign-in here lands in the launcher's own file (the keyring can't take it), and
+            // the setting keeps it there: else the next start in desktop mode hands it to the
+            // keyring, and Game Mode can't read it again.
+            ui::button(
+                "play-notice-sign-in".into(),
+                tr("Sign in").into(),
+                Kind::Primary,
+                &t,
             )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if account::keep_signin_copy(true, &[]).is_ok() {
+                    this.settings.keep_signin_without_keyring = true;
+                    this.save_settings();
+                }
+                this.begin_sign_in(None);
+                cx.notify();
+            }))
+            .into_any_element()
+        } else {
+            ui::button(
+                "play-notice-settings".into(),
+                tr("Open Settings").into(),
+                Kind::Secondary,
+                &t,
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.open_settings_section("Accounts");
+                cx.notify();
+            }))
+            .into_any_element()
+        }
     }
 
     /// The edition switch over the rail, in the top bar where Horizon's mark was: Horizon's mark
@@ -1249,7 +1288,7 @@ impl Launcher {
     }
 }
 
-pub(super) fn play_notice(message: String) -> Div {
+pub(super) fn play_notice(message: String, fix: Option<AnyElement>) -> Div {
     crate::glass::plate(radius::PANEL)
         .flex()
         .flex_col()
@@ -1260,7 +1299,7 @@ pub(super) fn play_notice(message: String) -> Div {
                 .flex()
                 .items_start()
                 .gap(px(10.))
-                .child(ui::icon("information-circle", 18., ui::danger()))
+                .child(ui::icon("information-circle", 18., ui::danger()).flex_none())
                 .child(
                     ui::text(14., FontWeight::NORMAL, ink::FULL)
                         .flex_1()
@@ -1269,6 +1308,7 @@ pub(super) fn play_notice(message: String) -> Div {
                         .child(message),
                 ),
         )
+        .children(fix.map(|fix| div().flex().justify_start().child(fix)))
 }
 
 /// Right padding for the invite code text field. In English ("Join"), the button is ~58 px wide,
@@ -1406,6 +1446,7 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 div().w(px(300.)).child(play_notice(
                     "Could not read the instance settings. Check the file permissions and retry saving your settings.".into(),
+                    None,
                 ))
             }
         }

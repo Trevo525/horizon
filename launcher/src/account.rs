@@ -680,6 +680,12 @@ pub trait SecretStore: Send + Sync {
     fn operations(&self) -> &Mutex<()> {
         session::process_lock()
     }
+    /// This store as the [`Layered`] one (Linux and FreeBSD: a keychain with the secrets file
+    /// beside it), which the "Keep my sign-in available without the system keyring" setting acts
+    /// on. None on macOS, Windows and memory.
+    fn layered(&self) -> Option<&Layered> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -715,6 +721,47 @@ pub fn keyring_no_answer(wait: Duration) -> String {
         "Your system keyring didn't answer within {seconds} seconds. Make sure it is running and unlocked, then restart the launcher.",
         &[("seconds", &wait.as_secs().max(1).to_string())],
     )
+}
+
+/// How long a keyring call may take in Steam's Game Mode ([`game_mode_here`]), where no unlock
+/// prompt can be seen, so none is being typed: an unlocked keyring answers well within it, a locked
+/// one never does, and Play says so at once rather than after [`KEYCHAIN_WAIT`].
+pub const GAME_MODE_KEYCHAIN_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether this launch is in Steam's Game Mode session (SteamOS and the other gamescope
+/// sessions), where the system keyring can't show its unlock prompt: KWallet's prompt belongs to
+/// the Plasma session, which Game Mode never starts, and the Deck logs in without a password, so
+/// PAM can't unlock the wallet either. Read from the environment, never from a D-Bus call that
+/// would wait for an answer nothing can give.
+pub fn game_mode_here() -> bool {
+    game_mode(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())
+}
+
+/// [`game_mode_here`] over `XDG_CURRENT_DESKTOP`, which the gamescope session sets to `gamescope`.
+/// Not `GAMESCOPE_WAYLAND_DISPLAY` or `SteamGamepadUI`: a gamescope nested in a desktop and Big
+/// Picture on a desktop set those too, and their keyring opens as usual.
+fn game_mode(current_desktop: Option<&str>) -> bool {
+    current_desktop.is_some_and(|desktops| {
+        desktops
+            .split(':')
+            .any(|desktop| desktop.eq_ignore_ascii_case("gamescope"))
+    })
+}
+
+/// What "Keep my sign-in available without the system keyring" risks, said beside its switch
+/// and when the CLI turns it on. The file's key sits beside it, so its encryption protects
+/// nothing from whoever can read the folder; and SteamOS doesn't encrypt its drive.
+pub const KEEP_SIGNIN_WARNING: &str = "Less secure: your sign-in is saved in a file the launcher opens without a password. Any program you run, or anyone who gets into this device's files, could use it to sign in to Minecraft as you, including changing your skin and name. Turn this on only to play in Steam's Game Mode, where the system keyring can't be unlocked.";
+
+/// What Play says when the sign-in is in the system keyring and this is Game Mode, which can't
+/// open it: the setting that keeps a copy outside it, or signing in there, is the way on.
+pub fn game_mode_keyring() -> String {
+    crate::i18n::tr(
+        "Your sign-in is in the system keyring, which can't be opened in Game Mode. Sign in again \
+         here, or in desktop mode turn on \"Keep my sign-in available without the system \
+         keyring\" in Settings → Accounts.",
+    )
+    .to_string()
 }
 
 /// One call to a [`Bounded`] keyring: its answer, or that the caller gave up on it.
@@ -1522,6 +1569,10 @@ pub struct Layered {
     keychain: Box<dyn SecretStore>,
     file: FileStore,
     away: std::sync::atomic::AtomicBool,
+    /// The "Keep my sign-in available without the system keyring" setting: every write keeps a
+    /// copy in the file too, and starts never hand the file's copies back, so Play works where
+    /// the keyring can't be opened (`game_mode_here`).
+    keep: std::sync::atomic::AtomicBool,
     /// What this run saw in the file and didn't hand over itself: put there, read there, or there
     /// when it started. Gone from the file later, the keychain answers again (another process
     /// handed it).
@@ -1532,11 +1583,13 @@ impl Layered {
     /// Starts by handing the keychain what the file kept while it was away, one secret at a time,
     /// up to the first it refuses; sign-outs it missed are done there too. Each is read again under
     /// the keychain's lock: one another process renewed or signed out meanwhile isn't handed over.
-    pub fn new(keychain: Box<dyn SecretStore>, file: FileStore) -> Self {
+    /// With `keep`, the file's copies are what Play reads where the keyring can't open: they stay.
+    pub fn new(keychain: Box<dyn SecretStore>, file: FileStore, keep: bool) -> Self {
         let layered = Self {
             keychain,
             file,
             away: Default::default(),
+            keep: std::sync::atomic::AtomicBool::new(keep),
             parked: Default::default(),
         };
         let keys: Vec<String> = layered
@@ -1548,6 +1601,10 @@ impl Layered {
         // Seen before the hand-over starts: whatever another process hands over meanwhile, this
         // run asks the keychain for it again.
         layered.parked.lock().unwrap().extend(keys.iter().cloned());
+        // Kept copies stay; and in Game Mode the keychain can't take them anyway.
+        if keep || game_mode_here() {
+            return layered;
+        }
         for key in keys {
             let handed = layered.keychain_writes(|| {
                 let Some(secret) = layered.file.entry(&key)? else {
@@ -1566,6 +1623,49 @@ impl Layered {
         layered
     }
 
+    /// Turns the file copy on for good (`keep`), or off: on, each of `keys` is read from the
+    /// keychain into the file at once, so the player needn't sign in again; off, every copy in
+    /// the file goes to the keychain first and then leaves the file (the start's hand-over).
+    /// `keep` changes only when this succeeds: the caller saves the setting only then.
+    pub fn keep_copy(&self, keep: bool, keys: &[String]) -> Result<(), String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if keep {
+            // The keychain first: a setting that turned on while it can't answer is no promise.
+            // A key the file holds already is the newer copy (written while the keychain was
+            // away), and stays as it is.
+            let mut copies = Vec::new();
+            for key in keys {
+                if self.file.entry(key)?.is_some() {
+                    continue;
+                }
+                if let Some(secret) = self.ask(|keychain| keychain.get(key))? {
+                    copies.push((key.clone(), secret));
+                }
+            }
+            for (key, secret) in copies {
+                self.park(&key, &secret)?;
+            }
+            self.keep.store(true, Relaxed);
+        } else {
+            // Every copy reaches the keychain before the setting goes: one it refuses stays in
+            // the file, and the setting stays on.
+            for key in self.file.entries()?.into_keys() {
+                self.keychain_writes(|| {
+                    let Some(secret) = self.file.entry(&key)? else {
+                        return Ok(());
+                    };
+                    match secret.as_str() {
+                        SIGNED_OUT => self.ask(|keychain| keychain.delete(&key)),
+                        _ => self.ask(|keychain| keychain.set(&key, &secret)),
+                    }?;
+                    self.unpark(&key, Some(secret))
+                })?;
+            }
+            self.keep.store(false, Relaxed);
+        }
+        Ok(())
+    }
+
     /// Runs `f`, a write to the keychain and what it reads first, holding the keychain's lock.
     fn keychain_writes<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         self.file.holding("keychain.lock", f)
@@ -1573,6 +1673,13 @@ impl Layered {
 
     fn is_away(&self) -> bool {
         self.away.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether a write goes straight to the file: the keychain was away, or this is Game Mode,
+    /// where a keychain write could only wait for a prompt nobody sees. A start in desktop mode
+    /// hands it over, unless the setting keeps it.
+    fn writes_to_file(&self) -> bool {
+        self.is_away() || game_mode_here()
     }
 
     /// Asks the keychain unless it was away; an error means it is away for the rest of the run.
@@ -1613,6 +1720,9 @@ impl Layered {
 }
 
 impl SecretStore for Layered {
+    fn layered(&self) -> Option<&Layered> {
+        Some(self)
+    }
     fn get(&self, key: &str) -> Result<Option<String>, String> {
         match self.file.entry(key)? {
             Some(secret) if secret == SIGNED_OUT => return Ok(None),
@@ -1627,15 +1737,27 @@ impl SecretStore for Layered {
         if self.is_away() && self.parked.lock().unwrap().remove(key) {
             self.away.store(false, std::sync::atomic::Ordering::Relaxed);
         }
-        self.ask(|keychain| keychain.get(key))
+        // Still asked in Game Mode (an unlocked keyring answers there), with the store's shorter
+        // wait; what it says when it can't is what to do about it.
+        self.ask(|keychain| keychain.get(key)).map_err(|why| {
+            if game_mode_here() {
+                game_mode_keyring()
+            } else {
+                why
+            }
+        })
     }
     fn set(&self, key: &str, secret: &str) -> Result<(), String> {
-        if self.is_away() {
+        if self.writes_to_file() {
             return self.park(key, secret);
         }
         self.keychain_writes(|| {
             let before = self.file.entry(key)?;
             match self.ask(|keychain| keychain.set(key, secret)) {
+                // The player keeps a copy where the keyring can't open (`keep`): both hold it.
+                Ok(()) if self.keep.load(std::sync::atomic::Ordering::Relaxed) => {
+                    self.park(key, secret)
+                }
                 Ok(()) => self.unpark(key, before),
                 Err(_) => self.park(key, secret),
             }
@@ -1643,7 +1765,7 @@ impl SecretStore for Layered {
     }
     fn delete(&self, key: &str) -> Result<(), String> {
         // The keychain may hold a copy: the mark hides it until it can go.
-        if self.is_away() {
+        if self.writes_to_file() {
             return self.park(key, SIGNED_OUT);
         }
         self.keychain_writes(|| {
@@ -1700,9 +1822,15 @@ pub fn store() -> &'static dyn SecretStore {
         .get_or_init(|| {
             #[cfg(all(not(test), any(target_os = "linux", target_os = "freebsd")))]
             if std::env::var_os("HORIZON_NO_KEYCHAIN").is_none() {
+                let wait = if game_mode_here() {
+                    GAME_MODE_KEYCHAIN_WAIT
+                } else {
+                    KEYCHAIN_WAIT
+                };
                 return Box::new(Layered::new(
-                    Box::new(Bounded::new(SystemStore, KEYCHAIN_WAIT)),
+                    Box::new(Bounded::new(SystemStore, wait)),
                     FileStore::launcher(),
+                    crate::backend::Settings::load().keep_signin_without_keyring,
                 ));
             }
             keychain_or_why().unwrap_or_else(|why| {
@@ -1711,6 +1839,18 @@ pub fn store() -> &'static dyn SecretStore {
             })
         })
         .as_ref()
+}
+
+/// Turns "Keep my sign-in available without the system keyring" on or off for the accounts in
+/// `keys` (their UUIDs): on, each one's secrets are copied from the keychain into the launcher's
+/// own encrypted file at once, so Play works in Game Mode without signing in again; off, the
+/// file's copies are handed back to the keychain and removed.
+pub fn keep_signin_copy(keep: bool, keys: &[String]) -> Result<(), String> {
+    match store().layered() {
+        Some(layered) => layered.keep_copy(keep, keys),
+        // macOS and Windows keep sign-ins only in their keychain; memory keeps nothing.
+        None => Ok(()),
+    }
 }
 
 /// Secrets never written to a file of the launcher's own, the Tailscale access token (it
@@ -1910,6 +2050,10 @@ pub struct NoOwner {
     /// account that plays can't: what is said instead of the refusal, which would tell a
     /// signed-in player to sign in.
     pub keyring: Option<String>,
+    /// Whether that is because the keyring didn't give the sign-in of the account that plays:
+    /// Play then offers the way past the keyring (Game Mode's sign-in, or the setting that keeps
+    /// a copy outside it). False for "doesn't own the game" and "signed out".
+    pub unreadable: bool,
 }
 impl std::fmt::Display for NoOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1949,6 +2093,8 @@ pub struct Launch {
     /// A renewed sign-in the keychain refused to keep: it plays now, and may have to sign in
     /// again next time.
     pub unsaved: Option<String>,
+    /// Whether the keyring didn't give the selected account's sign-in (`offline` says so).
+    pub unreadable: bool,
 }
 
 /// The last [`Launch::unsaved`], for the window or the terminal to show once.
@@ -1994,6 +2140,7 @@ pub fn launch(
                 eprintln!("Horizon: {said}");
                 if plays {
                     pass.offline = Some(said.clone());
+                    pass.unreadable = true;
                 }
                 unreadable = Some(said);
                 continue;
@@ -2051,6 +2198,7 @@ pub fn launch(
         Ok(pass)
     } else {
         Err(NoOwner {
+            unreadable: unreadable.is_some(),
             keyring: unreadable,
         })
     }
@@ -2079,6 +2227,7 @@ pub fn launch_for_game(
         // Why that account can't play (it doesn't own the game, signed out, an unread keyring).
         Err(NoOwner {
             keyring: pass.offline,
+            unreadable: pass.unreadable,
         })
     }
 }

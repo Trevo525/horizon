@@ -187,7 +187,14 @@ pub(super) fn lock_within(
 fn read(store: &dyn SecretStore, uuid: &str) -> Result<Option<Secrets>, String> {
     store
         .get(uuid)
-        .map_err(|_| "Could not read the keychain. Unlock it and retry.".to_string())?
+        .map_err(|why| {
+            // Game Mode can't show the unlock prompt: its message says what works there instead.
+            if super::game_mode_here() {
+                why
+            } else {
+                "Could not read the keychain. Unlock it and retry.".to_string()
+            }
+        })?
         .map(|text| serde_json::from_str(&text).map_err(|_| DAMAGED_SIGN_IN.into()))
         .transpose()
 }

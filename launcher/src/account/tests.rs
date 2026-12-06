@@ -1507,6 +1507,7 @@ fn launcher_with(keychain: &Arc<Keychain>, path: &Path) -> Layered {
     Layered::new(
         Box::new(Shared(keychain.clone())),
         FileStore::new(path.to_path_buf()),
+        false,
     )
 }
 
@@ -1538,6 +1539,118 @@ fn the_keychain_takes_back_what_the_file_kept_while_it_was_away() {
     assert_eq!(back.get("B").unwrap(), Some("secret-b".into()));
     assert!(!path.exists());
     remove_secrets_dir(&path);
+}
+
+/// A launcher with "Keep my sign-in available without the system keyring" on.
+fn launcher_keeping(keychain: &Arc<Keychain>, path: &Path) -> Layered {
+    Layered::new(
+        Box::new(Shared(keychain.clone())),
+        FileStore::new(path.to_path_buf()),
+        true,
+    )
+}
+
+#[test]
+fn with_the_setting_a_sign_in_still_reads_when_the_keychain_stops_answering() {
+    let path = secrets_file("kept");
+    let keychain = Arc::new(Keychain::default());
+    launcher_keeping(&keychain, &path)
+        .set("A", "secret-a")
+        .unwrap();
+    // Both hold it: the keychain, and the copy Play can read in Game Mode.
+    assert_eq!(keychain.kept.get("A").unwrap(), Some("secret-a".into()));
+    assert!(path.exists());
+    keychain.set_away(true);
+    let later = launcher_keeping(&keychain, &path);
+    let asked = keychain.asked();
+    assert_eq!(later.get("A").unwrap(), Some("secret-a".into()));
+    assert_eq!(
+        keychain.asked(),
+        asked,
+        "the file's copy was read without asking"
+    );
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn with_the_setting_a_start_leaves_the_file_copy_in_place() {
+    let path = secrets_file("kept-start");
+    let keychain = Arc::new(Keychain::default());
+    launcher_keeping(&keychain, &path)
+        .set("A", "secret-a")
+        .unwrap();
+    // The keychain answers at this start, and still the copy stays for the next Game Mode one.
+    let started = launcher_keeping(&keychain, &path);
+    assert!(path.exists());
+    assert_eq!(started.get("A").unwrap(), Some("secret-a".into()));
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn turning_the_setting_on_copies_the_keychains_sign_ins_into_the_file() {
+    let path = secrets_file("copied");
+    let keychain = Arc::new(Keychain::default());
+    let store = launcher_with(&keychain, &path);
+    store.set("A", "secret-a").unwrap();
+    assert!(
+        !path.exists(),
+        "off by default: the keychain alone holds it"
+    );
+    store.keep_copy(true, &["A".to_string()]).unwrap();
+    assert!(path.exists());
+    // In Game Mode, where no keychain call is answered, the copy is what Play reads.
+    keychain.set_away(true);
+    let game_mode = launcher_keeping(&keychain, &path);
+    assert_eq!(game_mode.get("A").unwrap(), Some("secret-a".into()));
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn turning_the_setting_off_hands_the_copies_back_and_removes_the_file() {
+    let path = secrets_file("handed-back");
+    let keychain = Arc::new(Keychain::default());
+    let store = launcher_keeping(&keychain, &path);
+    store.set("A", "secret-a").unwrap();
+    assert!(path.exists());
+    store.keep_copy(false, &[]).unwrap();
+    assert_eq!(keychain.kept.get("A").unwrap(), Some("secret-a".into()));
+    assert!(!path.exists());
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn turning_the_setting_on_keeps_a_newer_copy_the_file_already_holds() {
+    let path = secrets_file("newer");
+    let keychain = Arc::new(Keychain::default());
+    launcher_with(&keychain, &path)
+        .set("A", "old-token")
+        .unwrap();
+    // Renewed while the keychain was away: the file holds the newer token.
+    keychain.set_away(true);
+    launcher_with(&keychain, &path)
+        .set("A", "new-token")
+        .unwrap();
+    keychain.set_away(false);
+    let store = Layered {
+        keychain: Box::new(Shared(keychain.clone())),
+        file: FileStore::new(path.clone()),
+        away: Default::default(),
+        keep: Default::default(),
+        parked: Default::default(),
+    };
+    store.keep_copy(true, &["A".to_string()]).unwrap();
+    assert_eq!(store.get("A").unwrap(), Some("new-token".into()));
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn game_mode_is_the_gamescope_session() {
+    assert!(super::game_mode(Some("gamescope")));
+    assert!(super::game_mode(Some("KDE:gamescope")));
+    // Desktop mode, and a desktop running Big Picture or a nested gamescope.
+    assert!(!super::game_mode(Some("KDE")));
+    assert!(!super::game_mode(Some("")));
+    assert!(!super::game_mode(None));
 }
 
 #[test]
@@ -1693,6 +1806,7 @@ fn a_keychain_waiting_on_a_prompt_never_holds_the_file_up() {
                 keychain: Box::new(Shared(keychain)),
                 file: FileStore::new(path),
                 away: Default::default(),
+                keep: Default::default(),
                 parked: Default::default(),
             }
             .set("A", "secret-a")
@@ -1869,6 +1983,7 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
     let store = Arc::new(Layered::new(
         Box::new(Bounded::new(keyring, SILENT_WAIT)),
         FileStore::new(path.clone()),
+        false,
     ));
     let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
     let started = Instant::now();
@@ -1917,6 +2032,7 @@ fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
             SILENT_WAIT,
         )),
         FileStore::new(path.clone()),
+        false,
     );
     let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
     let refused = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap_err();
