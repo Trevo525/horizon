@@ -295,7 +295,7 @@ impl Launcher {
             .items_center()
             .gap(px(16.))
             .min_w_0()
-            .child(
+            .child(keyboard(
                 div()
                     .id("home-instance-icon")
                     .cursor_pointer()
@@ -305,7 +305,8 @@ impl Launcher {
                         cx.notify();
                     }))
                     .child(self.glass_instance_icon(&instance, 56.)),
-            )
+                &self.theme,
+            ))
             .child(
                 div()
                     .id("home-title")
@@ -902,7 +903,7 @@ impl Launcher {
         let (group, more) = if passive_other {
             (group, keyboard(more, &t))
         } else {
-            (keyboard(group, &t), more)
+            (keyboard_home(group, &t), more)
         };
         let mut wrap = div().relative().child(group.child(more));
         if open {
@@ -1093,7 +1094,7 @@ impl Launcher {
                 ui::edge::REST
             }))
             .child(ui::back_edge(radius::LARGE, 0.05, true))
-            .child(
+            .child(keyboard(
                 div()
                     .id("home-folder")
                     .relative()
@@ -1109,7 +1110,8 @@ impl Launcher {
                         let _ = std::fs::create_dir_all(&opener);
                         crate::glass_toast::open(cx, &opener);
                     }),
-            )
+                &t,
+            ))
             .when(open || self.folder_hovered, |d| d.child(more))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.folder_hovered = *hovered;
@@ -1204,6 +1206,7 @@ impl Launcher {
         let field = div()
             .id("friend-code")
             .track_focus(&self.friend_focus)
+            .child(crate::pad_nav::field(&self.friend_focus))
             .flex()
             .items_center()
             .size_full()
